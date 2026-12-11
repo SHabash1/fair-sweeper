@@ -6,12 +6,12 @@
 <style>
 /* Layout: title, control bar, status strip with rescue, scrollable field */
 /* Colors and fonts. The two blocks after this one are the dark theme. */
-:root{--bg:#eef1ec;--fg:#18231f;--muted:#55655d;--tile:#8fa89a;--tile-hi:#a9c0b2;--open:#fbfcfa;--line:#cfd8d1;--accent:#a84e00;--on-accent:#fff;--boom:#c7352b;
+:root{--bg:#eef1ec;--fg:#18231f;--muted:#55655d;--tile:#8fa89a;--tile-hi:#a9c0b2;--open:#fbfcfa;--line:#cfd8d1;--accent:#a84e00;--on-accent:#fff;--boom:#c7352b;--warn:#8a5a00;
  --n1:#1d5fc4;--n2:#2a7a35;--n3:#c02f26;--n4:#5b36a8;--n5:#8c3b12;--n6:#08757c;--n7:#222;--n8:#666;
  --display:'Space Grotesk',system-ui,sans-serif;--text:Inter,system-ui,sans-serif}
-@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#101714;--fg:#e4ede7;--muted:#98aaa0;--tile:#456055;--tile-hi:#577568;--open:#1a2420;--line:#2c3a34;--accent:#ffab4a;--on-accent:#1d1200;--boom:#e2554a;
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#101714;--fg:#e4ede7;--muted:#98aaa0;--tile:#456055;--tile-hi:#577568;--open:#1a2420;--line:#2c3a34;--accent:#ffab4a;--on-accent:#1d1200;--boom:#e2554a;--warn:#f2c14e;
  --n1:#7db0ff;--n2:#7fd08a;--n3:#ff8a80;--n4:#c2a5ff;--n5:#eaa377;--n6:#6fd3da;--n7:#eee;--n8:#aaa;color-scheme:dark}}
-:root[data-theme="dark"]{--bg:#101714;--fg:#e4ede7;--muted:#98aaa0;--tile:#456055;--tile-hi:#577568;--open:#1a2420;--line:#2c3a34;--accent:#ffab4a;--on-accent:#1d1200;--boom:#e2554a;
+:root[data-theme="dark"]{--bg:#101714;--fg:#e4ede7;--muted:#98aaa0;--tile:#456055;--tile-hi:#577568;--open:#1a2420;--line:#2c3a34;--accent:#ffab4a;--on-accent:#1d1200;--boom:#e2554a;--warn:#f2c14e;
  --n1:#7db0ff;--n2:#7fd08a;--n3:#ff8a80;--n4:#c2a5ff;--n5:#eaa377;--n6:#6fd3da;--n7:#eee;--n8:#aaa;color-scheme:dark}
 body{background:var(--bg);color:var(--fg);font-family:var(--text);padding-block:20px;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px))}
 main{max-width:940px;margin:auto;display:flex;flex-direction:column;gap:12px}
@@ -24,6 +24,8 @@ button[aria-pressed="true"]{background:var(--fg);color:var(--bg)}
 .stat small{font:400 12px var(--text);color:var(--muted);margin-right:6px}
 #status{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;justify-content:space-between;min-height:52px;box-sizing:border-box;padding:8px 12px;border:1px solid var(--line);border-radius:4px}
 #status.stuck{border:2px solid var(--accent)}
+#status.warn{border:2px solid var(--warn)}
+#status.warn #msg{color:var(--warn);font-weight:600}
 #rescue{background:var(--accent);color:var(--on-accent);border-color:var(--accent)}
 .scroll{overflow-x:auto;padding:3px}
 #field{display:grid;gap:2px;width:max-content;margin:auto;touch-action:manipulation;user-select:none;-webkit-user-select:none}
@@ -51,19 +53,32 @@ button[aria-pressed="true"]{background:var(--fg);color:var(--bg)}
 </main>
 <script src="engine.js"></script>
 <script>
-// UI code. It draws the board and turns input into calls on Mines (engine.js).
-//   g      the game object            cells  one <button> per square
-//   stuck  is a rescue on offer?      saved  square opened by the last rescue
+// UI code. It draws the board and sends the player's moves to the host.
+//   conn   the connection to the host, which owns the mines. conn.send(message)
+//          returns a promise of the reply. Nothing else in the page can see the mines.
+//   g      the view: what the player knows (numbers, flags). No mine positions.
+//   hint   the solver's verdict: 'start' | 'safe' | 'stuck' | 'unknown'
+//   prevHint  the verdict before the last move, used to explain a loss
+//   cells  one <button> per square         saved  square opened by the last rescue
 //   used   rescues taken this game
 // $("name") is shorthand for finding the element with that id.
 const $ = id => document.getElementById(id);
-let g, cells, used, start, timer, saved, stuck, flagMode = false;
+let conn, g, cells, used, start, timer, saved, hint, prevHint, flagMode = false;
+// generation counts games, so a reply that arrives after "New game" is ignored.
+// queue makes moves run one at a time, in the order they were made.
+let generation = 0, queue = Promise.resolve();
 
 // Builds a fresh game and its grid of buttons.
 function newGame() {
+  generation++;
   // The dropdown value is text like "9,9,10": width, height, mines.
   const [w, h, m] = $('level').value.split(',').map(Number);
-  g = Mines.createGame(w, h, m); used = 0; saved = -1; stuck = false; start = 0;
+  // The host is created here and handed straight to the connection, so the
+  // page keeps no reference to it. To play against a server, replace
+  // localConnection with one that sends messages over the network.
+  conn = Mines.localConnection(Mines.createHost(w, h, m));
+  g = Mines.createView(w, h, m);
+  used = 0; saved = -1; hint = prevHint = 'start'; start = 0;
   clearInterval(timer); $('time').textContent = 0;
   const f = $('field'); f.textContent = ''; f.style.gridTemplateColumns = `repeat(${w},30px)`;
   // Make one button per square and remember its index in data-i.
@@ -76,58 +91,94 @@ function newGame() {
 
 // Repaints everything from the current state. Call it after any change.
 function draw() {
+  const playing = g.status === 'playing';
   cells.forEach((b, i) => {
+    const isOpen = g.num[i] !== null;
     // n = the number to show (only for open squares).
-    const n = g.open[i] ? Mines.count(g, i) : 0;
-    const showMine = g.status === 'lost' && g.mine[i];
+    const n = isOpen ? g.num[i] : 0;
+    const showMine = g.status === 'lost' && g.exposed[i];
     // "a ? b : c" means: if a, then b, otherwise c. Chained, it picks the first
     // match: number, flag, mine (after losing), or nothing.
-    const text = g.open[i] ? (n || '') : g.flag[i] ? '⚑' : showMine ? '●' : '';
-    b.textContent = text;
+    b.textContent = isOpen ? (n || '') : g.flag[i] ? '⚑' : showMine ? '●' : '';
     b.style.color = n ? `var(--n${n})` : '';
     // Class names control how the square looks (see the styles at the top).
-    b.className = 'c' + (g.open[i] ? ' o' : '') + (i === g.boom ? ' boom' : '') + (i === saved ? ' saved' : '');
+    b.className = 'c' + (isOpen ? ' o' : '') + (i === g.boom ? ' boom' : '') + (i === saved ? ' saved' : '');
     b.setAttribute('aria-label', `Row ${(i / g.w | 0) + 1}, column ${i % g.w + 1}: ` +
-      (g.open[i] ? n + ' nearby mines' : g.flag[i] ? 'flagged' : showMine ? 'mine' : 'hidden'));
+      (isOpen ? n + ' nearby mines' : g.flag[i] ? 'flagged' : showMine ? 'mine' : 'hidden'));
   });
   // Update the counters, the rescue button and the message.
   $('left').textContent = g.mines - g.flag.filter(Boolean).length;
   $('used').textContent = used;
-  $('rescue').hidden = !stuck;
-  $('status').className = stuck ? 'stuck' : '';
+  $('rescue').hidden = !(playing && hint === 'stuck');
+  $('status').className = playing && hint === 'stuck' ? 'stuck' : playing && hint === 'unknown' ? 'warn' : '';
   $('msg').textContent =
     g.status === 'won' ? `Field cleared in ${$('time').textContent} seconds with ${used} rescue${used === 1 ? '' : 's'}.` :
-    g.status === 'lost' ? (g.wasStuck ? 'That was a gamble, and it hit a mine.' : 'You hit a mine. At least one square was provably safe.') :
-    stuck ? 'No square can be proven safe from here. Guess, or take a free rescue.' :
-    g.placed ? 'At least one square can be proven safe.' : 'Open any square to start.';
+    // After a loss, say whether the player had a provably safe move.
+    g.status === 'lost' ? ({ safe: 'You hit a mine. At least one square was provably safe.',
+                             stuck: 'That was a gamble, and it hit a mine.' }[prevHint] || 'You hit a mine.') :
+    hint === 'stuck' ? 'No square can be proven safe from here. Guess, or take a free rescue.' :
+    // The solver gave up, so we must not claim anything about this position.
+    hint === 'unknown' ? 'Warning: this position is too complex to check, so it is unknown whether a safe square exists. No rescue is offered.' :
+    hint === 'safe' ? 'At least one square can be proven safe.' : 'Open any square to start.';
 }
 
-// Every move goes through here. The solver runs only when squares were opened
-// or the game ended, not when a flag was toggled.
-function act(i, flag) {
+// Called after the host's reply is applied: ask the solver for a new verdict
+// if squares opened, and start or stop the clock.
+function afterReply(update) {
+  if (update.opened.length || g.status !== 'playing') {
+    saved = -1; prevHint = hint;
+    if (g.status === 'playing') hint = Mines.check(g);
+  }
+  // Start the clock on the first opened square, stop it when the game ends.
+  if (!start && update.opened.length) { start = Date.now(); timer = setInterval(tick, 500); }
+  if (g.status !== 'playing') { if (start) tick(); clearInterval(timer); }
+}
+
+// Every click, flag and key press goes through here. Moves are queued so
+// they run one at a time.
+function act(i, flag) { queue = queue.then(() => move(i, flag)).catch(console.error); }
+
+async function move(i, flag) {
   if (g.status !== 'playing') return;
-  // Remember how things were, so we can tell what this move changed.
-  const before = g.open.filter(Boolean).length, wasStuck = stuck;
-  // Open number: chord. Flag move: toggle flag. Otherwise: open the square.
-  if (g.open[i]) Mines.chord(g, i);
+  const gen = generation;
+  let toOpen = [];
+  // Open number: chord (open the rest around it). Flag move: toggle the flag
+  // here, since flags never go to the host. Otherwise: open the square.
+  if (g.num[i] !== null) toOpen = Mines.chord(g, i);
   else if (flag) Mines.toggleFlag(g, i);
-  else Mines.reveal(g, i);
-  g.wasStuck = wasStuck;
-  const changed = g.status !== 'playing' || g.open.filter(Boolean).length !== before;
-  // Ask the solver whether the player is now forced to guess.
-  if (changed) { saved = -1; stuck = Mines.isForcedGuess(g); }
-  // Start the clock on the first move, stop it when the game ends.
-  if (g.placed && !start) { start = Date.now(); timer = setInterval(tick, 500); }
-  if (g.status !== 'playing') { tick(); clearInterval(timer); }
+  else if (!g.flag[i]) toOpen = [i];
+  if (toOpen.length) {
+    const update = await conn.send({ type: 'reveal', cells: toOpen });
+    if (gen !== generation) return;
+    Mines.applyUpdate(g, update);
+    afterReply(update);
+  }
   draw();
 }
+
+// The rescue button asks the host for a safe square. The host checks for
+// itself that the player is really stuck.
+$('rescue').onclick = () => { queue = queue.then(rescueMove).catch(console.error); };
+
+async function rescueMove() {
+  if (g.status !== 'playing') return;
+  const gen = generation;
+  const update = await conn.send({ type: 'rescue' });
+  if (gen !== generation) return;
+  if (update.rescue < 0) { hint = Mines.check(g); draw(); return; }
+  Mines.applyUpdate(g, update);
+  used++; afterReply(update); saved = update.rescue;
+  draw();
+  cells[update.rescue].scrollIntoView({ block: 'nearest', inline: 'nearest' });
+}
+
 const tick = () => $('time').textContent = Math.floor((Date.now() - start) / 1000);
 
 // Touch screens have no right-click, so holding for 400 ms places a flag.
 // longPressed stops the release from also opening the square.
-let press, longPressed = false;
 // One listener on the whole board handles every square.
 // e.target.closest('.c') finds which square was touched.
+let press, longPressed = false;
 $('field').addEventListener('pointerdown', e => {
   longPressed = false;
   const b = e.target.closest('.c');
@@ -157,14 +208,6 @@ $('field').addEventListener('keydown', e => {
   e.preventDefault();
   if (cells[j]) { b.tabIndex = -1; cells[j].tabIndex = 0; cells[j].focus(); }
 });
-// The rescue button.
-$('rescue').onclick = () => {
-  const i = Mines.rescue(g); if (i < 0) return;
-  used++; saved = i; stuck = Mines.isForcedGuess(g);
-  if (g.status !== 'playing') { tick(); clearInterval(timer); }
-  draw();
-  cells[i].scrollIntoView({ block: 'nearest', inline: 'nearest' });
-};
 // Connect the remaining controls, then start the first game.
 $('mode').onclick = () => { flagMode = !flagMode; $('mode').setAttribute('aria-pressed', flagMode); };
 $('new').onclick = newGame;

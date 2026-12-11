@@ -1,13 +1,32 @@
-// Pure Minesweeper rules and solver. No DOM, so a server or mobile app can reuse it.
-// The whole game is one plain object "g". The board is a flat array, so
-// square (x, y) lives at index i = y * width + x.
-//   g.mine[i]  is there a mine here?      g.open[i]  has it been revealed?
-//   g.flag[i]  did the player flag it?    g.status   'playing' | 'won' | 'lost'
+// Minesweeper rules and solver. No page code, so it runs in a browser and in Node.
+//
+// The game is split into two sides, so the mines can later live on a server:
+//
+//   HOST  owns the secret: where the mines are. It places them on the first
+//         click, opens squares, and decides won or lost. See createHost().
+//   VIEW  is what the player knows: the numbers on opened squares and their own
+//         flags. It never holds mine positions. The solver reads only this.
+//         See createView().
+//
+// They talk with plain JSON messages, so the "connection" can later be a
+// network socket instead of a function call:
+//
+//   player -> host   {type: 'reveal', cells: [3, 7]}   open these squares
+//   player -> host   {type: 'rescue'}                  ask for a free safe square
+//   host -> player   an "update":
+//       { opened: [[index, number], ...],   squares that just opened, with their numbers
+//         status:  'playing' | 'won' | 'lost',
+//         boom:    index of the mine that was hit (-1 if none),
+//         mines:   every mine index, but only once the game is over (else null),
+//         rescue:  (rescue replies only) the square opened, or -1 if refused }
+//
+// Squares are numbered along the rows: square (x, y) is index y * width + x.
 //
 // The wrapper function keeps helpers private. The export at the bottom works
 // both in Node (require) and in the browser (a global called Mines).
 (function (root) {
   // Indexes of the up to 8 squares touching i, skipping any off the board.
+  // g can be the host's state or a view: anything with w (width) and h (height).
   function neighbors(g, i) {
     // Turn the single index back into a column (x) and row (y).
     // Example on a 9-wide board: i = 21 gives x = 3, y = 2. ("| 0" drops decimals.)
@@ -22,75 +41,166 @@
     return out;
   }
 
-  // rng can be swapped for a seeded one so tests are repeatable.
-  function createGame(w, h, mines, rng = Math.random) {
-    // A new game: everything hidden, no mines placed yet. boom is the square
-    // that exploded (-1 means none).
-    return { w, h, mines, rng, mine: Array(w * h).fill(false), open: Array(w * h).fill(false),
-             flag: Array(w * h).fill(false), placed: false, status: 'playing', boom: -1 };
+  // ===========================================================================
+  // HOST SIDE. Everything in this section may read where the mines are.
+  // ===========================================================================
+
+  // Makes a host. The game state "s" lives inside this function and is not
+  // reachable from outside: the only thing returned is handle(), which answers
+  // messages. rng can be swapped for a seeded one so tests are repeatable.
+  function createHost(w, h, mines, rng = Math.random) {
+    // Everything hidden, no mines placed yet. boom is the square that
+    // exploded (-1 means none).
+    const s = { w, h, mines, rng, mine: Array(w * h).fill(false), open: Array(w * h).fill(false),
+                placed: false, status: 'playing', boom: -1 };
+    return { handle: msg => handle(s, msg) };
   }
 
   // Mines are placed after the first click, keeping that square and its neighbors clear.
-  function placeMines(g, first) {
+  function placeMines(s, first) {
     // "near" is the clicked square plus its neighbors. "..." unpacks a list.
-    const near = new Set([first, ...neighbors(g, first)]);
+    const near = new Set([first, ...neighbors(s, first)]);
     // Candidate squares for mines. On very crowded boards only the clicked square is spared.
-    let pool = [...g.mine.keys()].filter(i => !near.has(i));
-    if (pool.length < g.mines) pool = [...g.mine.keys()].filter(i => i !== first);
+    let pool = [...s.mine.keys()].filter(i => !near.has(i));
+    if (pool.length < s.mines) pool = [...s.mine.keys()].filter(i => i !== first);
     // Partial Fisher-Yates shuffle: pick one random unused square per mine.
-    for (let n = 0; n < g.mines; n++) {
+    for (let n = 0; n < s.mines; n++) {
       // pool[0..n-1] are already used. Pick any later square j, swap it into
       // position n, and put a mine there. No square can be picked twice.
-      const j = n + Math.floor(g.rng() * (pool.length - n));
+      const j = n + Math.floor(s.rng() * (pool.length - n));
       [pool[n], pool[j]] = [pool[j], pool[n]];
-      g.mine[pool[n]] = true;
+      s.mine[pool[n]] = true;
     }
-    g.placed = true;
+    s.placed = true;
   }
 
   // The number shown on a square: how many of its neighbors are mines.
-  const count = (g, i) => neighbors(g, i).filter(n => g.mine[n]).length;
+  const hostCount = (s, i) => neighbors(s, i).filter(n => s.mine[n]).length;
 
-  // Opens a square. A zero opens its neighbors too (flood fill). A stack is used
-  // instead of recursion.
-  function reveal(g, i) {
-    // Ignore the click if the game is over, or the square is open or flagged.
-    if (g.status !== 'playing' || g.open[i] || g.flag[i]) return;
-    if (!g.placed) placeMines(g, i);
-    if (g.mine[i]) { g.status = 'lost'; g.boom = i; return; }
+  // Opens a square and returns the list of squares that opened, as
+  // [index, number] pairs. A zero opens its neighbors too (flood fill).
+  function openSquare(s, i) {
+    // Ignore it if the game is over or the square is already open.
+    if (s.status !== 'playing' || s.open[i]) return [];
+    if (!s.placed) placeMines(s, i);
+    if (s.mine[i]) { s.status = 'lost'; s.boom = i; return []; }
     // "stack" is a to-do list of squares to open. It starts with the clicked one.
-    const stack = [i];
+    // (A list is used instead of recursion, which could overflow on big boards.)
+    const opened = [], stack = [i];
     while (stack.length) {
       const c = stack.pop();
-      if (g.open[c]) continue;
-      g.open[c] = true; g.flag[c] = false;
+      if (s.open[c]) continue;
+      s.open[c] = true;
+      const n = hostCount(s, c);
+      opened.push([c, n]);
       // A blank square has no mines around it, so all its neighbors are safe to
       // add to the to-do list. This is what opens large empty areas at once.
-      if (count(g, c) === 0) for (const n of neighbors(g, c)) if (!g.open[n]) stack.push(n);
+      if (n === 0) for (const x of neighbors(s, c)) if (!s.open[x]) stack.push(x);
     }
     // filter(Boolean) keeps only the true values, so this counts open squares.
     // You win when every square without a mine is open.
-    if (g.open.filter(Boolean).length === g.w * g.h - g.mines) g.status = 'won';
+    if (s.open.filter(Boolean).length === s.w * s.h - s.mines) s.status = 'won';
+    return opened;
   }
 
-  // Only hidden squares can be flagged.
+  // What the host tells the player after a move. Mine positions are only
+  // included once the game is over.
+  function update(s, opened) {
+    const over = s.status !== 'playing';
+    return { opened, status: s.status, boom: s.boom,
+             mines: over ? s.mine.flatMap((m, i) => (m ? [i] : [])) : null };
+  }
+
+  // The host's own copy of what the player can see, built from its state.
+  // It has the same shape as a view, so the solver can read it.
+  function hostView(s) {
+    return { w: s.w, h: s.h, mines: s.mines, num: s.open.map((o, i) => (o ? hostCount(s, i) : null)) };
+  }
+
+  // Answers one message from the player. The host never trusts the message:
+  // bad indexes are skipped, and unknown requests get an error.
+  function handle(s, msg) {
+    if (msg && msg.type === 'reveal' && Array.isArray(msg.cells)) {
+      const opened = [];
+      for (const i of msg.cells)
+        if (Number.isInteger(i) && i >= 0 && i < s.open.length) opened.push(...openSquare(s, i));
+      return update(s, opened);
+    }
+    if (msg && msg.type === 'rescue') return rescue(s);
+    return { error: 'unknown request' };
+  }
+
+  // A free move. The host only grants it when the player really is forced to
+  // guess, so asking for it can't be used to peek at the mines.
+  // It uses s.mine to choose a square that is truly safe.
+  function rescue(s) {
+    if (s.status !== 'playing') return { rescue: -1, reason: 'not-stuck' };
+    const state = check(hostView(s));
+    if (state !== 'stuck') return { rescue: -1, reason: state === 'unknown' ? 'unknown' : 'not-stuck' };
+    const options = [...s.open.keys()].filter(i => !s.open[i] && !s.mine[i]);
+    // Prefer squares next to opened ones, since their numbers are more useful.
+    const border = options.filter(i => neighbors(s, i).some(n => s.open[n]));
+    const ordered = [...border, ...options.filter(i => !border.includes(i))];
+    let pick = ordered[0];
+    // Try up to 40 candidates on a copy of the game before committing, and take
+    // the first one that lets the player make logical progress again.
+    for (const i of ordered.slice(0, 40)) {
+      // slice() copies the open list, so testing a square doesn't change the real game.
+      const trial = { ...s, open: s.open.slice() };
+      openSquare(trial, i);
+      if (trial.status === 'won' || analyze(hostView(trial), 3e5).safe.length) { pick = i; break; }
+    }
+    return { ...update(s, openSquare(s, pick)), rescue: pick };
+  }
+
+  // ===========================================================================
+  // PLAYER SIDE. Nothing below this line may read where the mines are.
+  // ===========================================================================
+
+  // What the player knows at the start: nothing is open.
+  //   num[i]      null while hidden, otherwise the number shown on the square
+  //   flag[i]     the player's own flag (the host never sees flags)
+  //   exposed[i]  a mine revealed after the game ended
+  function createView(w, h, mines) {
+    return { w, h, mines, num: Array(w * h).fill(null), flag: Array(w * h).fill(false),
+             exposed: Array(w * h).fill(false), status: 'playing', boom: -1 };
+  }
+
+  // Applies an update from the host to the view.
+  function applyUpdate(g, u) {
+    for (const [i, n] of u.opened) { g.num[i] = n; g.flag[i] = false; }
+    g.status = u.status; g.boom = u.boom;
+    if (u.mines) for (const i of u.mines) g.exposed[i] = true;
+  }
+
+  // Only hidden squares can be flagged. Flags stay on the player's side.
   function toggleFlag(g, i) {
-    if (g.status === 'playing' && !g.open[i]) g.flag[i] = !g.flag[i];
+    if (g.status === 'playing' && g.num[i] === null) g.flag[i] = !g.flag[i];
   }
 
-  // Opens the rest around a number once enough neighbors are flagged.
+  // For an open number: if enough neighbors are flagged, returns the other
+  // hidden neighbors, which the player can now open. Otherwise returns [].
   function chord(g, i) {
-    if (!g.open[i]) return;
+    if (g.num[i] === null) return [];
     const ns = neighbors(g, i);
-    if (ns.filter(n => g.flag[n]).length !== count(g, i)) return;
-    for (const n of ns) reveal(g, n);
+    if (ns.filter(n => g.flag[n]).length !== g.num[i]) return [];
+    return ns.filter(n => g.num[n] === null && !g.flag[n]);
   }
 
-  // Exact deduction from what the player can see (open numbers + mine total).
-  // Flags are ignored because they can be wrong.
-  // Returns {safe, mines, complete}. complete=false means the search budget ran out.
+  // A fake connection to a host in the same page. send() takes a message and
+  // returns a promise of the reply, just like a network call would. The copy
+  // through JSON makes sure only plain data crosses, never a live reference
+  // into the host. To use a real server, replace this with one that sends the
+  // message over the network (fetch or a WebSocket) and returns its reply.
+  function localConnection(host) {
+    const copy = x => JSON.parse(JSON.stringify(x));
+    return { send: async msg => copy(host.handle(copy(msg))) };
+  }
+
   // ---------------------------------------------------------------------------
   // THE SOLVER. The question: "what can a perfect player be certain of?"
+  // It reads only a view (or the host's copy of one): numbers, board size, and
+  // the total number of mines.
   //
   // Worked example. Three hidden squares A B C sit above two open 1s, with a
   // wall on the left:
@@ -105,27 +215,30 @@
   // The code finds this by trying the combinations of mine (1) and clear (0)
   // and keeping those that agree with every number.
   // ---------------------------------------------------------------------------
+
+  // Exact deduction from what the player can see (open numbers + mine total).
+  // Flags are ignored because they can be wrong.
+  // Returns {safe, mines, complete}. complete=false means the search budget ran
+  // out, so the lists are empty and mean nothing.
   function analyze(g, budget = 3e6) {
     // Step 1: turn every open number into a constraint: "exactly <need> of these
     // hidden <cells> are mines". have/left track progress during the search.
-    // byCell maps a hidden square to the constraints that mention it.
     // In the example there are two constraints:
     //   { cells: [A, B],    need: 1 }
     //   { cells: [A, B, C], need: 1 }
     // "have" = mines placed so far, "left" = squares not decided yet.
-    const cons = [], byCell = new Map();
-    for (let i = 0; i < g.open.length; i++) {
-      if (!g.open[i]) continue;
-      const cells = neighbors(g, i).filter(n => !g.open[n]);
+    // byCell maps a hidden square to the constraints that mention it.
+    const byCell = new Map();
+    for (let i = 0; i < g.num.length; i++) {
+      if (g.num[i] === null) continue;
+      const cells = neighbors(g, i).filter(n => g.num[n] === null);
       if (!cells.length) continue;
-      const c = { cells, need: count(g, i), have: 0, left: cells.length };
-      cons.push(c);
+      const c = { cells, need: g.num[i], have: 0, left: cells.length };
       // For each hidden square, remember which constraints involve it.
       // (If it has no list yet, make an empty one, then add to it.)
       for (const n of cells) (byCell.get(n) || byCell.set(n, []).get(n)).push(c);
     }
 
-    // Split the border into independent groups, ordered so neighbors are searched together.
     // A "group" is a set of hidden squares linked through shared numbers. Two
     // groups far apart can't affect each other's numbers, so each is solved alone.
     const seen = new Set(), groups = [];
@@ -182,7 +295,7 @@
     // Combine groups under the global mine count.
     // "away" squares are hidden squares that touch no open number.
     const away = [];
-    for (let i = 0; i < g.open.length; i++) if (!g.open[i] && !byCell.has(i)) away.push(i);
+    for (let i = 0; i < g.num.length; i++) if (g.num[i] === null && !byCell.has(i)) away.push(i);
     // pre[i] = mine totals possible from the groups before i; suf[i] = from group i
     // onward. Together they answer "what can all the OTHER groups add up to?"
     const add = (set, totals) => {
@@ -222,36 +335,21 @@
     return { safe, mines, complete: true };
   }
 
-  // True only when it is proven that every possible move is a gamble.
-  function isForcedGuess(g) {
-    if (!g.placed || g.status !== 'playing') return false;
-    const a = analyze(g);
-    return a.complete && a.safe.length === 0;
-  }
-
-  // Opens one safe square, preferring one that makes logical progress possible again.
-  function rescue(g) {
-    if (!isForcedGuess(g)) return -1;
-    // Unlike analyze(), this looks at g.mine: it is the referee giving a free move.
-    const options = [...g.open.keys()].filter(i => !g.open[i] && !g.mine[i]);
-    // Prefer squares next to opened ones, since their numbers are more useful.
-    const border = options.filter(i => neighbors(g, i).some(n => g.open[n]));
-    const ordered = [...border, ...options.filter(i => !border.includes(i))];
-    let pick = ordered[0];
-    // Try up to 40 candidates on a copy of the board before committing.
-    for (const i of ordered.slice(0, 40)) {
-      // slice() copies the arrays, so testing a square doesn't change the real game.
-      const trial = { ...g, open: g.open.slice(), flag: g.flag.slice() };
-      trial.flag[i] = false;
-      reveal(trial, i);
-      if (trial.status === 'won' || analyze(trial, 3e5).safe.length) { pick = i; break; }
-    }
-    g.flag[pick] = false;
-    reveal(g, pick);
-    return pick;
+  // The solver's verdict on a position, as one word:
+  //   'start'    nothing is open yet
+  //   'safe'     at least one square is provably safe
+  //   'stuck'    nothing is provably safe, so every move is a gamble
+  //   'unknown'  the search ran out of budget, so the solver can't say.
+  //              Callers should warn the player instead of guessing.
+  // budget is passed on to analyze (a small one forces 'unknown' in tests).
+  function check(g, budget) {
+    if (!g.num.some(n => n !== null)) return 'start';
+    const a = analyze(g, budget);
+    if (!a.complete) return 'unknown';
+    return a.safe.length ? 'safe' : 'stuck';
   }
 
   // Make the functions available to the page and to Node.
-  const api = { neighbors, createGame, placeMines, count, reveal, toggleFlag, chord, analyze, isForcedGuess, rescue };
+  const api = { neighbors, createHost, createView, applyUpdate, toggleFlag, chord, localConnection, analyze, check };
   if (typeof module !== 'undefined') module.exports = api; else root.Mines = api;
 })(this);
