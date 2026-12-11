@@ -57,15 +57,18 @@ button[aria-pressed="true"]{background:var(--fg);color:var(--bg)}
 //   g      the game object            cells  one <button> per square
 //   stuck  is a rescue on offer?      saved  square opened by the last rescue
 //   used   rescues taken this game
+// $("name") is shorthand for finding the element with that id.
 const $ = id => document.getElementById(id);
 let g, cells, used, start, timer, saved, stuck, flagMode = false;
 
 // Builds a fresh game and its grid of buttons.
 function newGame() {
+  // The dropdown value is text like "9,9,10": width, height, mines.
   const [w, h, m] = $('level').value.split(',').map(Number);
   g = Mines.createGame(w, h, m); used = 0; saved = -1; stuck = false; start = 0;
   clearInterval(timer); $('time').textContent = 0;
   const f = $('field'); f.textContent = ''; f.style.gridTemplateColumns = `repeat(${w},30px)`;
+  // Make one button per square and remember its index in data-i.
   cells = Array.from({ length: w * h }, (_, i) => {
     const b = document.createElement('button');
     b.className = 'c'; b.dataset.i = i; b.tabIndex = i ? -1 : 0; f.append(b); return b;
@@ -76,15 +79,20 @@ function newGame() {
 // Repaints everything from the current state. Call it after any change.
 function draw() {
   cells.forEach((b, i) => {
+    // n = the number to show (only for open squares).
     const n = g.open[i] ? Mines.count(g, i) : 0;
     const showMine = g.status === 'lost' && g.mine[i];
+    // "a ? b : c" means: if a, then b, otherwise c. Chained, it picks the first
+    // match: number, flag, mine (after losing), or nothing.
     const text = g.open[i] ? (n || '') : g.flag[i] ? '⚑' : showMine ? '●' : '';
     b.textContent = text;
     b.style.color = n ? `var(--n${n})` : '';
+    // Class names control how the square looks (see the styles at the top).
     b.className = 'c' + (g.open[i] ? ' o' : '') + (i === g.boom ? ' boom' : '') + (i === saved ? ' saved' : '');
     b.setAttribute('aria-label', `Row ${(i / g.w | 0) + 1}, column ${i % g.w + 1}: ` +
       (g.open[i] ? n + ' nearby mines' : g.flag[i] ? 'flagged' : showMine ? 'mine' : 'hidden'));
   });
+  // Update the counters, the rescue button and the message.
   $('left').textContent = g.mines - g.flag.filter(Boolean).length;
   $('used').textContent = used;
   $('rescue').hidden = !stuck;
@@ -100,13 +108,17 @@ function draw() {
 // or the game ended, not when a flag was toggled.
 function act(i, flag) {
   if (g.status !== 'playing') return;
+  // Remember how things were, so we can tell what this move changed.
   const before = g.open.filter(Boolean).length, wasStuck = stuck;
+  // Open number: chord. Flag move: toggle flag. Otherwise: open the square.
   if (g.open[i]) Mines.chord(g, i);
   else if (flag) Mines.toggleFlag(g, i);
   else Mines.reveal(g, i);
   g.wasStuck = wasStuck;
   const changed = g.status !== 'playing' || g.open.filter(Boolean).length !== before;
+  // Ask the solver whether the player is now forced to guess.
   if (changed) { saved = -1; stuck = Mines.isForcedGuess(g); }
+  // Start the clock on the first move, stop it when the game ends.
   if (g.placed && !start) { start = Date.now(); timer = setInterval(tick, 500); }
   if (g.status !== 'playing') { tick(); clearInterval(timer); }
   draw();
@@ -116,6 +128,8 @@ const tick = () => $('time').textContent = Math.floor((Date.now() - start) / 100
 // Touch screens have no right-click, so holding for 400 ms places a flag.
 // longPressed stops the release from also opening the square.
 let press, longPressed = false;
+// One listener on the whole board handles every square.
+// e.target.closest('.c') finds which square was touched.
 $('field').addEventListener('pointerdown', e => {
   longPressed = false;
   const b = e.target.closest('.c');
@@ -128,6 +142,7 @@ $('field').addEventListener('click', e => {
   if (b && !longPressed) act(+b.dataset.i, flagMode);
   longPressed = false;
 });
+// "contextmenu" is a right-click. preventDefault hides the browser menu.
 $('field').addEventListener('contextmenu', e => {
   e.preventDefault();
   const b = e.target.closest('.c');
@@ -152,6 +167,7 @@ $('rescue').onclick = () => {
   draw();
   cells[i].scrollIntoView({ block: 'nearest', inline: 'nearest' });
 };
+// Connect the remaining controls, then start the first game.
 $('mode').onclick = () => { flagMode = !flagMode; $('mode').setAttribute('aria-pressed', flagMode); };
 $('new').onclick = newGame;
 $('level').onchange = newGame;

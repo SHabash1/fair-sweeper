@@ -51,9 +51,16 @@ It only uses what the player can see: the open numbers and the total mine count.
 4. **Mine count.** Discard combinations that don't fit the total number of mines.
 5. **Verdict.** Never a mine means safe. Always a mine means mine.
 
-Example: two hidden squares, A and B, sit next to a `1`. The possibilities are
-"A is the mine" or "B is the mine". Neither square is safe in both. If nothing
-else on the board decides it, that is a forced guess.
+Example: three hidden squares sit above two open 1s, with a wall on the left.
+
+```
+| A B C
+| 1 1 ?
+```
+
+The left `1` says one of A or B is a mine. The middle `1` says only one of A, B
+or C is a mine. That one is already A or B, so C is safe. A and B stay unknown
+until something else decides them.
 
 The search has a work limit. If a position is too complex to finish, `analyze`
 returns `complete: false` and no rescue is offered.
