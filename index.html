@@ -1,9 +1,11 @@
+<!-- The interface. build.js turns this into index.html. -->
 <title>Fair sweeper</title>
 <meta name="claude:search" content="A playable Minesweeper game with a rescue hint that appears only when no square can be proven safe. Beginner, intermediate and expert boards, flag mode for phones, keyboard controls.">
 <meta name="claude:viewport-fit-sides" content="cover">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=Inter:wght@400;600&display=swap">
 <style>
 /* Layout: title, control bar, status strip with rescue, scrollable field */
+/* Colors and fonts. The two blocks after this one are the dark theme. */
 :root{--bg:#eef1ec;--fg:#18231f;--muted:#55655d;--tile:#8fa89a;--tile-hi:#a9c0b2;--open:#fbfcfa;--line:#cfd8d1;--accent:#a84e00;--on-accent:#fff;--boom:#c7352b;
  --n1:#1d5fc4;--n2:#2a7a35;--n3:#c02f26;--n4:#5b36a8;--n5:#8c3b12;--n6:#08757c;--n7:#222;--n8:#666;
  --display:'Space Grotesk',system-ui,sans-serif;--text:Inter,system-ui,sans-serif}
@@ -49,7 +51,15 @@ button[aria-pressed="true"]{background:var(--fg);color:var(--bg)}
 </main>
 <script>
 // Pure Minesweeper rules and solver. No DOM, so a server or mobile app can reuse it.
+// The whole game is one plain object "g". The board is a flat array, so
+// square (x, y) lives at index i = y * width + x.
+//   g.mine[i]  is there a mine here?      g.open[i]  has it been revealed?
+//   g.flag[i]  did the player flag it?    g.status   'playing' | 'won' | 'lost'
+//
+// The wrapper function keeps helpers private. The export at the bottom works
+// both in Node (require) and in the browser (a global called Mines).
 (function (root) {
+  // Indexes of the up to 8 squares touching i, skipping any off the board.
   function neighbors(g, i) {
     const x = i % g.w, y = (i / g.w) | 0, out = [];
     for (let dy = -1; dy <= 1; dy++)
@@ -60,6 +70,7 @@ button[aria-pressed="true"]{background:var(--fg);color:var(--bg)}
     return out;
   }
 
+  // rng can be swapped for a seeded one so tests are repeatable.
   function createGame(w, h, mines, rng = Math.random) {
     return { w, h, mines, rng, mine: Array(w * h).fill(false), open: Array(w * h).fill(false),
              flag: Array(w * h).fill(false), placed: false, status: 'playing', boom: -1 };
@@ -68,8 +79,10 @@ button[aria-pressed="true"]{background:var(--fg);color:var(--bg)}
   // Mines are placed after the first click, keeping that square and its neighbors clear.
   function placeMines(g, first) {
     const near = new Set([first, ...neighbors(g, first)]);
+    // Candidate squares for mines. On very crowded boards only the clicked square is spared.
     let pool = [...g.mine.keys()].filter(i => !near.has(i));
     if (pool.length < g.mines) pool = [...g.mine.keys()].filter(i => i !== first);
+    // Partial Fisher-Yates shuffle: pick one random unused square per mine.
     for (let n = 0; n < g.mines; n++) {
       const j = n + Math.floor(g.rng() * (pool.length - n));
       [pool[n], pool[j]] = [pool[j], pool[n]];
@@ -78,8 +91,11 @@ button[aria-pressed="true"]{background:var(--fg);color:var(--bg)}
     g.placed = true;
   }
 
+  // The number shown on a square: how many of its neighbors are mines.
   const count = (g, i) => neighbors(g, i).filter(n => g.mine[n]).length;
 
+  // Opens a square. A zero opens its neighbors too (flood fill). A stack is used
+  // instead of recursion.
   function reveal(g, i) {
     if (g.status !== 'playing' || g.open[i] || g.flag[i]) return;
     if (!g.placed) placeMines(g, i);
@@ -94,6 +110,7 @@ button[aria-pressed="true"]{background:var(--fg);color:var(--bg)}
     if (g.open.filter(Boolean).length === g.w * g.h - g.mines) g.status = 'won';
   }
 
+  // Only hidden squares can be flagged.
   function toggleFlag(g, i) {
     if (g.status === 'playing' && !g.open[i]) g.flag[i] = !g.flag[i];
   }
@@ -110,6 +127,9 @@ button[aria-pressed="true"]{background:var(--fg);color:var(--bg)}
   // Flags are ignored because they can be wrong.
   // Returns {safe, mines, complete}. complete=false means the search budget ran out.
   function analyze(g, budget = 3e6) {
+    // Step 1: turn every open number into a constraint: "exactly <need> of these
+    // hidden <cells> are mines". have/left track progress during the search.
+    // byCell maps a hidden square to the constraints that mention it.
     const cons = [], byCell = new Map();
     for (let i = 0; i < g.open.length; i++) {
       if (!g.open[i]) continue;
@@ -131,6 +151,10 @@ button[aria-pressed="true"]{background:var(--fg);color:var(--bg)}
       groups.push(group);
     }
 
+    // Step 2: for each group, try every mine/no-mine assignment (backtracking),
+    // abandoning a branch as soon as any number becomes impossible to satisfy.
+    // For each possible mine total we record which squares were ever a mine
+    // ("one") and ever clear ("zero"). nodes counts work against the budget.
     let nodes = 0;
     const solved = [];
     for (const cells of groups) {
@@ -144,6 +168,7 @@ button[aria-pressed="true"]{background:var(--fg);color:var(--bg)}
           return;
         }
         const cs = byCell.get(cells[k]);
+        // v = 0 tries "clear", v = 1 tries "mine".
         for (let v = 0; v <= 1; v++) {
           let ok = true;
           for (const c of cs) {
@@ -159,8 +184,11 @@ button[aria-pressed="true"]{background:var(--fg);color:var(--bg)}
     }
 
     // Combine groups under the global mine count.
+    // "away" squares are hidden squares that touch no open number.
     const away = [];
     for (let i = 0; i < g.open.length; i++) if (!g.open[i] && !byCell.has(i)) away.push(i);
+    // pre[i] = mine totals possible from the groups before i; suf[i] = from group i
+    // onward. Together they answer "what can all the OTHER groups add up to?"
     const add = (set, totals) => {
       const out = new Set();
       for (const a of set) for (const b of totals.keys()) out.add(a + b);
@@ -170,8 +198,11 @@ button[aria-pressed="true"]{background:var(--fg);color:var(--bg)}
     for (const s of solved) pre.push(add(pre[pre.length - 1], s.totals));
     suf[solved.length] = new Set([0]);
     for (let i = solved.length - 1; i >= 0; i--) suf[i] = add(suf[i + 1], solved[i].totals);
+    // The border's total is valid if the leftover mines fit in the away squares.
     const fits = border => g.mines - border >= 0 && g.mines - border <= away.length;
 
+    // Step 3: a square that is a mine in no valid layout is safe. One that is
+    // clear in no valid layout is a mine. Anything else is unknown.
     const safe = [], mines = [];
     solved.forEach((s, gi) => {
       const can1 = [], can0 = [];
@@ -183,6 +214,7 @@ button[aria-pressed="true"]{background:var(--fg);color:var(--bg)}
       }
       s.cells.forEach((c, j) => { if (!can1[j]) safe.push(c); else if (!can0[j]) mines.push(c); });
     });
+    // Away squares are interchangeable, so they are all safe, all mines, or all unknown.
     const sums = [...pre[solved.length]].filter(fits);
     if (away.length) {
       if (sums.every(t => g.mines - t === 0)) safe.push(...away);
@@ -201,10 +233,12 @@ button[aria-pressed="true"]{background:var(--fg);color:var(--bg)}
   // Opens one safe square, preferring one that makes logical progress possible again.
   function rescue(g) {
     if (!isForcedGuess(g)) return -1;
+    // Unlike analyze(), this looks at g.mine: it is the referee giving a free move.
     const options = [...g.open.keys()].filter(i => !g.open[i] && !g.mine[i]);
     const border = options.filter(i => neighbors(g, i).some(n => g.open[n]));
     const ordered = [...border, ...options.filter(i => !border.includes(i))];
     let pick = ordered[0];
+    // Try up to 40 candidates on a copy of the board before committing.
     for (const i of ordered.slice(0, 40)) {
       const trial = { ...g, open: g.open.slice(), flag: g.flag.slice() };
       trial.flag[i] = false;
@@ -222,9 +256,14 @@ button[aria-pressed="true"]{background:var(--fg);color:var(--bg)}
 
 </script>
 <script>
+// UI code. It draws the board and turns input into calls on Mines (engine.js).
+//   g      the game object            cells  one <button> per square
+//   stuck  is a rescue on offer?      saved  square opened by the last rescue
+//   used   rescues taken this game
 const $ = id => document.getElementById(id);
 let g, cells, used, start, timer, saved, stuck, flagMode = false;
 
+// Builds a fresh game and its grid of buttons.
 function newGame() {
   const [w, h, m] = $('level').value.split(',').map(Number);
   g = Mines.createGame(w, h, m); used = 0; saved = -1; stuck = false; start = 0;
@@ -237,6 +276,7 @@ function newGame() {
   draw();
 }
 
+// Repaints everything from the current state. Call it after any change.
 function draw() {
   cells.forEach((b, i) => {
     const n = g.open[i] ? Mines.count(g, i) : 0;
@@ -259,6 +299,8 @@ function draw() {
     g.placed ? 'At least one square can be proven safe.' : 'Open any square to start.';
 }
 
+// Every move goes through here. The solver runs only when squares were opened
+// or the game ended, not when a flag was toggled.
 function act(i, flag) {
   if (g.status !== 'playing') return;
   const before = g.open.filter(Boolean).length, wasStuck = stuck;
@@ -274,6 +316,8 @@ function act(i, flag) {
 }
 const tick = () => $('time').textContent = Math.floor((Date.now() - start) / 1000);
 
+// Touch screens have no right-click, so holding for 400 ms places a flag.
+// longPressed stops the release from also opening the square.
 let press, longPressed = false;
 $('field').addEventListener('pointerdown', e => {
   longPressed = false;
@@ -293,6 +337,7 @@ $('field').addEventListener('contextmenu', e => {
   // Touch long-press also fires contextmenu; the timer already handled it.
   if (b && e.pointerType !== 'touch' && !longPressed) act(+b.dataset.i, true);
 });
+// Arrow keys move focus; only one square is in the Tab order at a time.
 $('field').addEventListener('keydown', e => {
   const b = e.target.closest('.c'); if (!b) return;
   const i = +b.dataset.i, x = i % g.w;
@@ -302,6 +347,7 @@ $('field').addEventListener('keydown', e => {
   e.preventDefault();
   if (cells[j]) { b.tabIndex = -1; cells[j].tabIndex = 0; cells[j].focus(); }
 });
+// The rescue button.
 $('rescue').onclick = () => {
   const i = Mines.rescue(g); if (i < 0) return;
   used++; saved = i; stuck = Mines.isForcedGuess(g);

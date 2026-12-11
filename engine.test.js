@@ -1,5 +1,7 @@
 // Compares the solver with brute force on small random boards. Run: node engine.test.js
+// The idea: check the fast solver against a slow one that is obviously correct.
 const M = require('./engine.js');
+// Seeded random numbers, so every run tests the same boards.
 let seed = 1;
 const rng = () => (seed = (seed * 48271) % 2147483647) / 2147483647;
 let positions = 0, forced = 0, failures = 0;
@@ -8,6 +10,8 @@ for (let t = 0; t < 4000; t++) {
   const g = M.createGame(w, h, mines, rng);
   M.reveal(g, Math.floor(rng() * w * h));
   for (let step = 0; step < 4 && g.status === 'playing'; step++) {
+    // Brute force: try every way of placing the mines on the hidden squares, keep the
+    // layouts that match the visible numbers, and count how often each square is a mine.
     const hidden = [...g.open.keys()].filter(i => !g.open[i]);
     const ones = new Map(hidden.map(i => [i, 0]));
     let total = 0;
@@ -19,11 +23,13 @@ for (let t = 0; t < 4000; t++) {
       total++;
       for (const i of set) ones.set(i, ones.get(i) + 1);
     }
+    // Safe = mine in 0 layouts. Certain mine = mine in all layouts.
     const a = M.analyze(g), s = x => x.sort((p, q) => p - q).join();
     positions++;
     const wantSafe = hidden.filter(i => ones.get(i) === 0);
     if (!wantSafe.length) forced++;
     if (s(a.safe) !== s(wantSafe) || s(a.mines) !== s(hidden.filter(i => ones.get(i) === total))) failures++;
+    // Open a random safe square to reach a new position.
     const safeLeft = hidden.filter(i => !g.mine[i]);
     M.reveal(g, safeLeft[Math.floor(rng() * safeLeft.length)]);
   }
