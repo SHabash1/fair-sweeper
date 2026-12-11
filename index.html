@@ -1,4 +1,4 @@
-<!-- The interface. The rules and solver are in engine.js, loaded below. -->
+<!-- The interface. It loads board.js, host.js (rules, mines, solver) and player.js below. -->
 <title>Fair sweeper</title>
 <meta name="claude:search" content="A playable Minesweeper game with a rescue hint that appears only when no square can be proven safe. Beginner, intermediate and expert boards, flag mode for phones, keyboard controls.">
 <meta name="claude:viewport-fit-sides" content="cover">
@@ -51,13 +51,16 @@ button[aria-pressed="true"]{background:var(--fg);color:var(--bg)}
  <div class="scroll"><div id="field" role="grid" aria-label="Minefield"></div></div>
  <p>Keyboard: arrow keys to move, Enter to open, F to flag.</p>
 </main>
-<script src="engine.js"></script>
+<script src="board.js"></script>
+<script src="host.js"></script>
+<script src="player.js"></script>
 <script>
 // UI code. It draws the board and sends the player's moves to the host.
 //   conn   the connection to the host, which owns the mines. conn.send(message)
 //          returns a promise of the reply. Nothing else in the page can see the mines.
 //   g      the view: what the player knows (numbers, flags). No mine positions.
-//   hint   the solver's verdict: 'start' | 'safe' | 'stuck' | 'unknown'
+//   hint   the host's verdict on the position: 'start' | 'safe' | 'stuck' | 'unknown'.
+//          The page has no solver of its own: it only shows what the host says.
 //   prevHint  the verdict before the last move, used to explain a loss
 //   cells  one <button> per square         saved  square opened by the last rescue
 //   used   rescues taken this game
@@ -119,15 +122,15 @@ function draw() {
     hint === 'stuck' ? 'No square can be proven safe from here. Guess, or take a free rescue.' :
     // The solver gave up, so we must not claim anything about this position.
     hint === 'unknown' ? 'Warning: this position is too complex to check, so it is unknown whether a safe square exists. No rescue is offered.' :
-    hint === 'safe' ? 'At least one square can be proven safe.' : 'Open any square to start.';
+    hint === 'safe' ? 'At least one square can be proven safe.' : hint === 'start' ? 'Open any square to start.' : '';
 }
 
-// Called after the host's reply is applied: ask the solver for a new verdict
+// Called after the host's reply is applied: take over the host's new verdict
 // if squares opened, and start or stop the clock.
 function afterReply(update) {
   if (update.opened.length || g.status !== 'playing') {
     saved = -1; prevHint = hint;
-    if (g.status === 'playing') hint = Mines.check(g);
+    if (g.status === 'playing') hint = update.verdict;
   }
   // Start the clock on the first opened square, stop it when the game ends.
   if (!start && update.opened.length) { start = Date.now(); timer = setInterval(tick, 500); }
@@ -165,7 +168,8 @@ async function rescueMove() {
   const gen = generation;
   const update = await conn.send({ type: 'rescue' });
   if (gen !== generation) return;
-  if (update.rescue < 0) { hint = Mines.check(g); draw(); return; }
+  // Refused: the host says the player is not stuck. Take its word and redraw.
+  if (update.rescue < 0) { hint = update.verdict; draw(); return; }
   Mines.applyUpdate(g, update);
   used++; afterReply(update); saved = update.rescue;
   draw();

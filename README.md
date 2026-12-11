@@ -9,52 +9,65 @@ Open `index.html` in a browser. There is nothing to build or install.
 To run the tests you need Node.js:
 
 ```bash
-node engine.test.js   # takes a little while
+node test.js   # takes a little while
 ```
 
 ## Files
 
-| File | What it does |
-| --- | --- |
-| `index.html` | The page: layout, styles, and the code that handles clicks and drawing. |
-| `engine.js` | The host (rules, mines), the player's view, and the solver. No page code, so it also runs in Node. |
-| `engine.test.js` | Compares the solver with brute force and checks the host keeps the mines secret. |
+| File | Runs on | What it does |
+| --- | --- | --- |
+| `index.html` | player | The page: layout, styles, and the code that handles clicks and drawing. |
+| `player.js` | player | What the player knows (numbers, flags) and the code that sends moves. No mines, no solver. |
+| `board.js` | both | How squares touch each other. Nothing else. |
+| `host.js` | host | The rules, the mines, and the solver. |
+| `test.js` | - | Compares the solver with brute force and checks the host keeps its secrets. |
 
-`index.html` loads `engine.js` with a script tag, so keep the two files in the same folder.
+`index.html` loads the three `.js` files with script tags, in the order `board.js`,
+`host.js`, `player.js`, so keep them in the same folder.
 
-Suggested reading order: the top of `engine.js` (the host/view picture), then the
-script at the bottom of `index.html`, then `analyze` last.
+Suggested reading order: the top of `player.js` (the messages), then the script at
+the bottom of `index.html`, then `host.js` from the top, and `analyze` last.
 
-## Host and view
+## Host and player
 
 The game is split in two so the mines can later live on a server.
 
-| | Host | View |
+| | Host | Player |
 | --- | --- | --- |
 | Knows where the mines are | yes | **no** |
 | Knows the numbers on open squares | yes | yes |
 | Knows the player's flags | no | yes |
 | Decides won or lost | yes | no |
-| Runs the solver | only to check a rescue | yes, to show hints |
+| Runs the solver | **yes, always** | **never** |
 
-They talk with small JSON messages:
+The player's page does not contain the solver. In the browser, `host.js` only
+makes `createHost` available, and the solver stays private inside the file.
+
+They talk with small JSON messages (full list at the top of `player.js`):
 
 ```
 player -> host   {type: 'reveal', cells: [3, 7]}   open these squares
 player -> host   {type: 'rescue'}                  ask for a free safe square
-host -> player   {opened: [[index, number], ...], status, boom, mines, rescue}
+host -> player   {opened: [[index, number], ...], status, boom, mines, verdict, rescue}
 ```
 
-`mines` in the reply is `null` until the game is over, then it lists every mine.
-The host does not trust the player: bad indexes are ignored, and a rescue is only
-granted if the host's own check says the player is really stuck.
+After every move the host runs the solver and sends back a **verdict**, one of
+`'start'`, `'safe'` (a safe square exists), `'stuck'` (every move is a gamble) or
+`'unknown'` (the solver gave up). The page just shows it.
+
+A rescue is only granted when the host's own latest verdict is `'stuck'`. Nothing
+the player sends can change that, so a rescue can't be used as a hint on demand.
+The host also ignores bad input, such as indexes that are off the board.
+
+Options when making a host: `createHost(w, h, mines, rng, { hints: false })` turns
+off verdicts and rescues for a mode where players get no help, and `budget` limits
+how much work the solver may do.
 
 Today both sides run in the same page. `Mines.localConnection(host)` pretends to
 be a network connection: you call `send(message)` and get a promise of the reply.
-To move the host to a server, write a connection with the same `send` that posts
-the message over the network. The page code does not need to change.
-
-The board is a flat list, so square `(x, y)` is at index `y * w + x`.
+To move the host to a server, put `board.js` and `host.js` on the server and write
+a connection with the same `send` that posts the message over the network. The
+page code does not need to change, and the page would stop loading `host.js`.
 
 ## What happens on a click
 
@@ -64,53 +77,75 @@ The board is a flat list, so square `(x, y)` is at index `y * w + x`.
 3. The page sends `{type: 'reveal', cells}` to the host.
 4. The host opens the squares. On the first reveal it places the mines, so the
    first click is always safe.
-5. The reply goes through `applyUpdate`, which fills in the numbers on the view.
-6. `Mines.check(view)` asks the solver for a verdict and `draw()` repaints.
+5. The host runs the solver on the new position and replies with the opened
+   squares and the verdict.
+6. `applyUpdate` fills in the numbers on the player's view and `draw()` repaints.
 
 ## How the solver works
 
 It only uses what the player can see: the open numbers and the total mine count.
+It has two layers.
 
-1. **Constraints.** Each number says how many of its hidden neighbors are mines.
-2. **Groups.** Hidden squares that share numbers are solved together. Separate
-   areas are solved separately, which is much faster.
-3. **Search.** For each group, try every mine/clear combination that satisfies
-   the numbers.
-4. **Mine count.** Discard combinations that don't fit the total number of mines.
-5. **Verdict.** Never a mine means safe. Always a mine means mine.
+**Layer 1, `quick`: the rules a person uses.** Each number says "exactly N of
+these hidden squares are mines".
 
-Example: three hidden squares sit above two open 1s, with a wall on the left.
+1. If N is 0, every square in it is safe.
+2. If N equals the number of squares, they are all mines.
+3. If one number's squares are all inside another's, the leftover squares hold the
+   difference. Example: a `1` touching A and B, and a `1` touching A, B and C. C
+   holds 1 - 1 = 0 mines, so C is safe.
+4. Once every mine is found, all other hidden squares are safe.
 
-```
-| A B C
-| 1 1 ?
-```
+It repeats until nothing new turns up. Everything it finds is certain, but it can
+miss things. It is fast, and it settles most positions.
 
-The left `1` says one of A or B is a mine. The middle `1` says only one of A, B
-or C is a mine. That one is already A or B, so C is safe. A and B stay unknown
-until something else decides them.
+**Layer 2, `analyze`: an exact search.** It tries every mine/clear combination
+that matches the numbers (backtracking) and finds everything, but it can be slow.
+Squares linked through shared numbers are searched as a group, and the total
+mine count is used to rule out combinations.
+
+`check` runs layer 1 first. If that finds a safe square, the verdict is `'safe'`
+with no search at all. Only when layer 1 finds nothing does it run layer 2, which
+is the only way to prove the player is really stuck.
+
+Measured on 200 simulated Expert games, the check is about 2.7 times quicker with
+layer 1 than with the exact search alone.
 
 ## When the solver gives up
 
-The search has a work limit. If a position is too complex, `analyze` returns
-`complete: false` and its lists mean nothing. `Mines.check` turns this into the
-verdict `'unknown'`, and the page shows a warning instead of a hint:
+The exact search has a work limit. If a position is too complex, `analyze`
+returns `complete: false`, and `check` gives the verdict `'unknown'`. The page
+then shows a warning instead of a hint, and the host refuses rescues:
 
 > Warning: this position is too complex to check, so it is unknown whether a safe
 > square exists. No rescue is offered.
 
-The verdicts are `'start'` (nothing open yet), `'safe'`, `'stuck'` and `'unknown'`.
-The host also refuses a rescue when its own verdict is `'unknown'`.
+This happened in about 1 in 100 simulated Expert games. In those positions the
+border is one big linked group of 70 to 90 squares. See below for a way to
+handle that.
+
+## Ideas for a stronger exact layer
+
+Backtracking is exact but its cost can explode on one large linked group. Two
+well known ways around that:
+
+- **Frontier dynamic programming.** Walk along the border one square at a time and
+  keep only the squares that still matter to an unfinished number. The cost
+  depends on how wide that frontier is, not on how many layouts there are, and
+  borders are usually thin rings. It also gives exact answers about the mine count.
+- **A SAT solver.** Ask "can this square be a mine?" and "can it be clear?" for each
+  square. Each answer can reuse layouts found earlier.
 
 ## Things to know before adding a server
 
-- The host is hidden from the page's code, but both still run in the player's
-  browser, so someone using the developer tools could find the mines. Real
-  secrecy only starts once the host runs on a server.
+- Both sides still run in the player's browser today, so someone using the
+  developer tools could find the mines. Real secrecy only starts once the host
+  runs on a server.
 - A server has to keep one host per game, and handle `reveal` and `rescue`
   messages from each player.
-- `analyze` and `check` only need a view, so the player's browser can keep
-  running them for hints.
+- The solver runs on every move that opens something. On a server, that cost
+  adds up with many players. The fast layer keeps it small, and a cap on the work
+  (`budget`) keeps one hard position from stalling everyone.
 - For moving mines, the host would need a new message type, and every player's
   view would need the numbers around the moved mine updated. Today the host only
   reports squares that opened.
