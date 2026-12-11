@@ -4,27 +4,26 @@ Minesweeper that offers a free rescue when no square can be proven safe.
 
 ## Run it
 
-You need Node.js to build and test. There are no packages to install.
+Open `index.html` in a browser. There is nothing to build or install.
+
+To run the solver tests you need Node.js:
 
 ```bash
-node build.js         # writes index.html
-node engine.test.js   # checks the solver (takes a little while)
+node engine.test.js   # takes a little while
 ```
-
-Then open `index.html` in a browser.
 
 ## Files
 
 | File | What it does |
 | --- | --- |
+| `index.html` | The page: layout, styles, and the code that handles clicks and drawing. |
 | `engine.js` | Game rules and solver. No page code, so it also runs in Node. |
-| `page.html` | Layout, styles, and the code that handles clicks and drawing. |
-| `build.js` | Puts `engine.js` inside `page.html` to make `index.html`. |
 | `engine.test.js` | Compares the solver with brute force. |
-| `index.html` | Generated. Don't edit it by hand. |
+
+`index.html` loads `engine.js` with a script tag, so keep the two files in the same folder.
 
 Suggested reading order: `engine.js` down to `chord`, then the script at the bottom
-of `page.html`, then `analyze`.
+of `index.html`, then `analyze`.
 
 ## How the game is stored
 
@@ -33,7 +32,7 @@ index `y * w + x`. `mine`, `open` and `flag` are arrays of true/false.
 
 ## What happens on a click
 
-1. `act()` in `page.html` receives the square.
+1. `act()` in `index.html` receives the square.
 2. It calls `chord`, `toggleFlag` or `reveal` in the engine.
 3. On the first reveal, `placeMines` runs, so the first click is always safe.
 4. `isForcedGuess` asks the solver whether any square is provably safe.
