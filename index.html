@@ -1,9 +1,11 @@
+<!-- The interface. The rules and solver are in engine.js, loaded below. -->
 <title>Fair sweeper</title>
 <meta name="claude:search" content="A playable Minesweeper game with a rescue hint that appears only when no square can be proven safe. Beginner, intermediate and expert boards, flag mode for phones, keyboard controls.">
 <meta name="claude:viewport-fit-sides" content="cover">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=Inter:wght@400;600&display=swap">
 <style>
 /* Layout: title, control bar, status strip with rescue, scrollable field */
+/* Colors and fonts. The two blocks after this one are the dark theme. */
 :root{--bg:#eef1ec;--fg:#18231f;--muted:#55655d;--tile:#8fa89a;--tile-hi:#a9c0b2;--open:#fbfcfa;--line:#cfd8d1;--accent:#a84e00;--on-accent:#fff;--boom:#c7352b;
  --n1:#1d5fc4;--n2:#2a7a35;--n3:#c02f26;--n4:#5b36a8;--n5:#8c3b12;--n6:#08757c;--n7:#222;--n8:#666;
  --display:'Space Grotesk',system-ui,sans-serif;--text:Inter,system-ui,sans-serif}
@@ -47,189 +49,24 @@ button[aria-pressed="true"]{background:var(--fg);color:var(--bg)}
  <div class="scroll"><div id="field" role="grid" aria-label="Minefield"></div></div>
  <p>Keyboard: arrow keys to move, Enter to open, F to flag.</p>
 </main>
+<script src="engine.js"></script>
 <script>
-// Pure Minesweeper rules and solver. No DOM, so a server or mobile app can reuse it.
-(function (root) {
-  function neighbors(g, i) {
-    const x = i % g.w, y = (i / g.w) | 0, out = [];
-    for (let dy = -1; dy <= 1; dy++)
-      for (let dx = -1; dx <= 1; dx++) {
-        const a = x + dx, b = y + dy;
-        if ((dx || dy) && a >= 0 && b >= 0 && a < g.w && b < g.h) out.push(b * g.w + a);
-      }
-    return out;
-  }
-
-  function createGame(w, h, mines, rng = Math.random) {
-    return { w, h, mines, rng, mine: Array(w * h).fill(false), open: Array(w * h).fill(false),
-             flag: Array(w * h).fill(false), placed: false, status: 'playing', boom: -1 };
-  }
-
-  // Mines are placed after the first click, keeping that square and its neighbors clear.
-  function placeMines(g, first) {
-    const near = new Set([first, ...neighbors(g, first)]);
-    let pool = [...g.mine.keys()].filter(i => !near.has(i));
-    if (pool.length < g.mines) pool = [...g.mine.keys()].filter(i => i !== first);
-    for (let n = 0; n < g.mines; n++) {
-      const j = n + Math.floor(g.rng() * (pool.length - n));
-      [pool[n], pool[j]] = [pool[j], pool[n]];
-      g.mine[pool[n]] = true;
-    }
-    g.placed = true;
-  }
-
-  const count = (g, i) => neighbors(g, i).filter(n => g.mine[n]).length;
-
-  function reveal(g, i) {
-    if (g.status !== 'playing' || g.open[i] || g.flag[i]) return;
-    if (!g.placed) placeMines(g, i);
-    if (g.mine[i]) { g.status = 'lost'; g.boom = i; return; }
-    const stack = [i];
-    while (stack.length) {
-      const c = stack.pop();
-      if (g.open[c]) continue;
-      g.open[c] = true; g.flag[c] = false;
-      if (count(g, c) === 0) for (const n of neighbors(g, c)) if (!g.open[n]) stack.push(n);
-    }
-    if (g.open.filter(Boolean).length === g.w * g.h - g.mines) g.status = 'won';
-  }
-
-  function toggleFlag(g, i) {
-    if (g.status === 'playing' && !g.open[i]) g.flag[i] = !g.flag[i];
-  }
-
-  // Opens the rest around a number once enough neighbors are flagged.
-  function chord(g, i) {
-    if (!g.open[i]) return;
-    const ns = neighbors(g, i);
-    if (ns.filter(n => g.flag[n]).length !== count(g, i)) return;
-    for (const n of ns) reveal(g, n);
-  }
-
-  // Exact deduction from what the player can see (open numbers + mine total).
-  // Flags are ignored because they can be wrong.
-  // Returns {safe, mines, complete}. complete=false means the search budget ran out.
-  function analyze(g, budget = 3e6) {
-    const cons = [], byCell = new Map();
-    for (let i = 0; i < g.open.length; i++) {
-      if (!g.open[i]) continue;
-      const cells = neighbors(g, i).filter(n => !g.open[n]);
-      if (!cells.length) continue;
-      const c = { cells, need: count(g, i), have: 0, left: cells.length };
-      cons.push(c);
-      for (const n of cells) (byCell.get(n) || byCell.set(n, []).get(n)).push(c);
-    }
-
-    // Split the border into independent groups, ordered so neighbors are searched together.
-    const seen = new Set(), groups = [];
-    for (const start of byCell.keys()) {
-      if (seen.has(start)) continue;
-      const group = [start]; seen.add(start);
-      for (let k = 0; k < group.length; k++)
-        for (const c of byCell.get(group[k]))
-          for (const n of c.cells) if (!seen.has(n)) { seen.add(n); group.push(n); }
-      groups.push(group);
-    }
-
-    let nodes = 0;
-    const solved = [];
-    for (const cells of groups) {
-      const val = [], totals = new Map(); // mines used -> {can1[], can0[]}
-      (function search(k, used) {
-        if (++nodes > budget) return;
-        if (k === cells.length) {
-          let t = totals.get(used);
-          if (!t) totals.set(used, t = { one: [], zero: [] });
-          for (let j = 0; j < k; j++) (val[j] ? t.one : t.zero)[j] = true;
-          return;
-        }
-        const cs = byCell.get(cells[k]);
-        for (let v = 0; v <= 1; v++) {
-          let ok = true;
-          for (const c of cs) {
-            c.have += v; c.left--;
-            if (c.have > c.need || c.have + c.left < c.need) ok = false;
-          }
-          if (ok) { val[k] = v; search(k + 1, used + v); }
-          for (const c of cs) { c.have -= v; c.left++; }
-        }
-      })(0, 0);
-      if (nodes > budget) return { safe: [], mines: [], complete: false };
-      solved.push({ cells, totals });
-    }
-
-    // Combine groups under the global mine count.
-    const away = [];
-    for (let i = 0; i < g.open.length; i++) if (!g.open[i] && !byCell.has(i)) away.push(i);
-    const add = (set, totals) => {
-      const out = new Set();
-      for (const a of set) for (const b of totals.keys()) out.add(a + b);
-      return out;
-    };
-    const pre = [new Set([0])], suf = [];
-    for (const s of solved) pre.push(add(pre[pre.length - 1], s.totals));
-    suf[solved.length] = new Set([0]);
-    for (let i = solved.length - 1; i >= 0; i--) suf[i] = add(suf[i + 1], solved[i].totals);
-    const fits = border => g.mines - border >= 0 && g.mines - border <= away.length;
-
-    const safe = [], mines = [];
-    solved.forEach((s, gi) => {
-      const can1 = [], can0 = [];
-      for (const [k, t] of s.totals) {
-        let ok = false;
-        for (const a of pre[gi]) { for (const b of suf[gi + 1]) if (fits(a + b + k)) { ok = true; break; } if (ok) break; }
-        if (!ok) continue;
-        s.cells.forEach((_, j) => { if (t.one[j]) can1[j] = true; if (t.zero[j]) can0[j] = true; });
-      }
-      s.cells.forEach((c, j) => { if (!can1[j]) safe.push(c); else if (!can0[j]) mines.push(c); });
-    });
-    const sums = [...pre[solved.length]].filter(fits);
-    if (away.length) {
-      if (sums.every(t => g.mines - t === 0)) safe.push(...away);
-      else if (sums.every(t => g.mines - t === away.length)) mines.push(...away);
-    }
-    return { safe, mines, complete: true };
-  }
-
-  // True only when it is proven that every possible move is a gamble.
-  function isForcedGuess(g) {
-    if (!g.placed || g.status !== 'playing') return false;
-    const a = analyze(g);
-    return a.complete && a.safe.length === 0;
-  }
-
-  // Opens one safe square, preferring one that makes logical progress possible again.
-  function rescue(g) {
-    if (!isForcedGuess(g)) return -1;
-    const options = [...g.open.keys()].filter(i => !g.open[i] && !g.mine[i]);
-    const border = options.filter(i => neighbors(g, i).some(n => g.open[n]));
-    const ordered = [...border, ...options.filter(i => !border.includes(i))];
-    let pick = ordered[0];
-    for (const i of ordered.slice(0, 40)) {
-      const trial = { ...g, open: g.open.slice(), flag: g.flag.slice() };
-      trial.flag[i] = false;
-      reveal(trial, i);
-      if (trial.status === 'won' || analyze(trial, 3e5).safe.length) { pick = i; break; }
-    }
-    g.flag[pick] = false;
-    reveal(g, pick);
-    return pick;
-  }
-
-  const api = { neighbors, createGame, placeMines, count, reveal, toggleFlag, chord, analyze, isForcedGuess, rescue };
-  if (typeof module !== 'undefined') module.exports = api; else root.Mines = api;
-})(this);
-
-</script>
-<script>
+// UI code. It draws the board and turns input into calls on Mines (engine.js).
+//   g      the game object            cells  one <button> per square
+//   stuck  is a rescue on offer?      saved  square opened by the last rescue
+//   used   rescues taken this game
+// $("name") is shorthand for finding the element with that id.
 const $ = id => document.getElementById(id);
 let g, cells, used, start, timer, saved, stuck, flagMode = false;
 
+// Builds a fresh game and its grid of buttons.
 function newGame() {
+  // The dropdown value is text like "9,9,10": width, height, mines.
   const [w, h, m] = $('level').value.split(',').map(Number);
   g = Mines.createGame(w, h, m); used = 0; saved = -1; stuck = false; start = 0;
   clearInterval(timer); $('time').textContent = 0;
   const f = $('field'); f.textContent = ''; f.style.gridTemplateColumns = `repeat(${w},30px)`;
+  // Make one button per square and remember its index in data-i.
   cells = Array.from({ length: w * h }, (_, i) => {
     const b = document.createElement('button');
     b.className = 'c'; b.dataset.i = i; b.tabIndex = i ? -1 : 0; f.append(b); return b;
@@ -237,17 +74,23 @@ function newGame() {
   draw();
 }
 
+// Repaints everything from the current state. Call it after any change.
 function draw() {
   cells.forEach((b, i) => {
+    // n = the number to show (only for open squares).
     const n = g.open[i] ? Mines.count(g, i) : 0;
     const showMine = g.status === 'lost' && g.mine[i];
+    // "a ? b : c" means: if a, then b, otherwise c. Chained, it picks the first
+    // match: number, flag, mine (after losing), or nothing.
     const text = g.open[i] ? (n || '') : g.flag[i] ? '⚑' : showMine ? '●' : '';
     b.textContent = text;
     b.style.color = n ? `var(--n${n})` : '';
+    // Class names control how the square looks (see the styles at the top).
     b.className = 'c' + (g.open[i] ? ' o' : '') + (i === g.boom ? ' boom' : '') + (i === saved ? ' saved' : '');
     b.setAttribute('aria-label', `Row ${(i / g.w | 0) + 1}, column ${i % g.w + 1}: ` +
       (g.open[i] ? n + ' nearby mines' : g.flag[i] ? 'flagged' : showMine ? 'mine' : 'hidden'));
   });
+  // Update the counters, the rescue button and the message.
   $('left').textContent = g.mines - g.flag.filter(Boolean).length;
   $('used').textContent = used;
   $('rescue').hidden = !stuck;
@@ -259,22 +102,32 @@ function draw() {
     g.placed ? 'At least one square can be proven safe.' : 'Open any square to start.';
 }
 
+// Every move goes through here. The solver runs only when squares were opened
+// or the game ended, not when a flag was toggled.
 function act(i, flag) {
   if (g.status !== 'playing') return;
+  // Remember how things were, so we can tell what this move changed.
   const before = g.open.filter(Boolean).length, wasStuck = stuck;
+  // Open number: chord. Flag move: toggle flag. Otherwise: open the square.
   if (g.open[i]) Mines.chord(g, i);
   else if (flag) Mines.toggleFlag(g, i);
   else Mines.reveal(g, i);
   g.wasStuck = wasStuck;
   const changed = g.status !== 'playing' || g.open.filter(Boolean).length !== before;
+  // Ask the solver whether the player is now forced to guess.
   if (changed) { saved = -1; stuck = Mines.isForcedGuess(g); }
+  // Start the clock on the first move, stop it when the game ends.
   if (g.placed && !start) { start = Date.now(); timer = setInterval(tick, 500); }
   if (g.status !== 'playing') { tick(); clearInterval(timer); }
   draw();
 }
 const tick = () => $('time').textContent = Math.floor((Date.now() - start) / 1000);
 
+// Touch screens have no right-click, so holding for 400 ms places a flag.
+// longPressed stops the release from also opening the square.
 let press, longPressed = false;
+// One listener on the whole board handles every square.
+// e.target.closest('.c') finds which square was touched.
 $('field').addEventListener('pointerdown', e => {
   longPressed = false;
   const b = e.target.closest('.c');
@@ -287,12 +140,14 @@ $('field').addEventListener('click', e => {
   if (b && !longPressed) act(+b.dataset.i, flagMode);
   longPressed = false;
 });
+// "contextmenu" is a right-click. preventDefault hides the browser menu.
 $('field').addEventListener('contextmenu', e => {
   e.preventDefault();
   const b = e.target.closest('.c');
   // Touch long-press also fires contextmenu; the timer already handled it.
   if (b && e.pointerType !== 'touch' && !longPressed) act(+b.dataset.i, true);
 });
+// Arrow keys move focus; only one square is in the Tab order at a time.
 $('field').addEventListener('keydown', e => {
   const b = e.target.closest('.c'); if (!b) return;
   const i = +b.dataset.i, x = i % g.w;
@@ -302,6 +157,7 @@ $('field').addEventListener('keydown', e => {
   e.preventDefault();
   if (cells[j]) { b.tabIndex = -1; cells[j].tabIndex = 0; cells[j].focus(); }
 });
+// The rescue button.
 $('rescue').onclick = () => {
   const i = Mines.rescue(g); if (i < 0) return;
   used++; saved = i; stuck = Mines.isForcedGuess(g);
@@ -309,6 +165,7 @@ $('rescue').onclick = () => {
   draw();
   cells[i].scrollIntoView({ block: 'nearest', inline: 'nearest' });
 };
+// Connect the remaining controls, then start the first game.
 $('mode').onclick = () => { flagMode = !flagMode; $('mode').setAttribute('aria-pressed', flagMode); };
 $('new').onclick = newGame;
 $('level').onchange = newGame;
